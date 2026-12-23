@@ -1,0 +1,16 @@
+Code scanning rules vendored into the Tracefox scan workflow.
+
+Source: https://gitlab.com/gitlab-org/security-products/sast-rules.git
+Commit: 33f1b38cd66c74655cf5b12fc0e3dec303804fb9
+
+Only rules whose own header names one of the licences below were copied. Rules under the Commons Clause,
+the GitLab Enterprise Edition licence, LGPL or GPL were left behind. See docs/scanner-licences.md in the
+portal repository for why.
+
+  26 rules: Apache 2.0 (c) gosec
+  244 rules: MIT (c) GitLab Inc.
+
+Each rule file keeps the licence and attribution header it arrived with. The licences themselves:
+
+  MIT (c) GitLab Inc.       https://gitlab.com/gitlab-org/security-products/sast-rules/-/blob/main/LICENSE
+  Apache 2.0 (c) gosec      https://github.com/securego/gosec/blob/master/LICENSE.txt

@@ -1,0 +1,398 @@
+# The Tracefox scan, as a client's own workflow calls it (decision 0025).
+#
+# This file is the source. It is published, unchanged, to the public repository tracefox-io/scan-workflow,
+# and clients call it pinned to a commit of that repository. Nothing in this repository runs it.
+#
+# What it does, in two jobs:
+#   scan  runs Gitleaks and Trivy over the checked-out commit and uploads their reports to the portal,
+#         authenticated by the run's own GitHub OIDC token. No API key is stored anywhere.
+#   gate  asks the portal for this commit's verdict and fails unless the answer is, exactly, "pass".
+#
+# Rules this file keeps, each checked by tests/unit/scan-workflow.test.ts:
+#   - Every action is pinned by commit SHA and every image by digest. A scanner is part of the client's supply
+#     chain, and a moved tag is how a scanner becomes the attack.
+#   - No client code runs here: no install, no build. The scanners read files; they execute nothing.
+#   - Gitleaks runs with --redact, so a secret's value never leaves the client's runner (decision 0018).
+#   - The raw reports live only in RUNNER_TEMP, are never printed, never uploaded as an artifact, and are
+#     deleted when the job ends, pass or fail. What is sent is cut down first: no source line leaves the runner.
+#   - Inputs reach scripts through env, never through ${{ }} inside a script, so an input cannot become code.
+#   - The gate fails closed: an unreachable portal, an unreadable answer or anything but "pass" fails it.
+name: Tracefox scan
+
+on:
+  workflow_call:
+    inputs:
+      portal-url:
+        description: The Tracefox portal address your Tracefox contact gave you, starting with https://
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  scan:
+    name: scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PORTAL_URL: ${{ inputs.portal-url }}
+      # The audience the portal checks the token for (SCAN_OIDC_AUDIENCE). Not a secret.
+      OIDC_AUDIENCE: tracefox-portal-scan
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # 0.77.0
+      SEMGREP_IMAGE: semgrep/semgrep@sha256:b68f9b68483955b85042dac7b4533757779625a02dcf91e470da4c2df1b430be # 1.145.0
+      # The directory the rules are mounted at inside the engine. The engine prefixes every rule id it reports
+      # with this name, and the portal strips exactly this prefix (SCAN_RULES_MOUNT). Changing it would churn
+      # the fingerprint of every code finding in every repository, so it is not a free choice.
+      RULES_MOUNT: tracefox-rules
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The code-scanning rules, from this workflow's own repository at the very commit the client pinned, so
+      # the rules and the workflow can never be a version apart. They are not fetched from a registry: a scan
+      # should not fail because somebody else's service is having a bad day.
+      #
+      # job.workflow_repository and job.workflow_sha are what GitHub's context documentation points at for a
+      # called workflow, but the documentation does not actually confirm that they name the CALLED workflow's
+      # repository rather than the caller's, and there is no way to confirm it without a real run. So this does
+      # not trust it: the next step checks that the rules arrived and refuses to report a scan if they did not.
+      # The failure mode is then "nobody looked at the code", which is true, rather than "the code is clean".
+      - name: Check out the Tracefox rules
+        id: rules
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .tracefox-rules
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare
+        id: prepare
+        run: |
+          set -euo pipefail
+          case "$PORTAL_URL" in
+            https://*) ;;
+            *) echo "::error::portal-url must start with https://, so the token is never sent in the clear."; exit 1 ;;
+          esac
+          work="$RUNNER_TEMP/tracefox"
+          rm -rf "$work" && mkdir -p "$work" && chmod 700 "$work"
+          echo "work=$work" >> "$GITHUB_OUTPUT"
+
+          # What each tool looks at, as a digest (decision 0021). Two runs with the same digest covered the same
+          # ground, which is what lets a later scan mark a finding fixed. A config file that narrows what a tool
+          # reports is part of its ground, so changing one makes the next scan "different ground", and the
+          # findings it no longer reports become not_rescanned rather than fixed. The scanner version is left
+          # out on purpose: upgrading the scanner must not strand every finding as not_rescanned.
+          file_digest() { if [ -f "$1" ]; then sha256sum "$1" | cut -c1-64; else echo none; fi; }
+          scope() { LC_ALL=C sort | sha256sum | cut -c1-40; }
+          gitleaks_scope=$(printf '%s\n' \
+            "tool=gitleaks" "mode=dir" "target=." \
+            "config=$(file_digest .gitleaks.toml)" "ignore=$(file_digest .gitleaksignore)" | scope)
+          trivy_scope=$(printf '%s\n' \
+            "tool=trivy" "mode=fs" "target=." "scanners=vuln,misconfig" \
+            "config=$(file_digest trivy.yaml)" "ignore=$(file_digest .trivyignore)" \
+            "ignore-yaml=$(file_digest .trivyignore.yaml)" | scope)
+          # The rule set is part of the ground this tool covered, so its digest goes in the scope. Vendoring a
+          # new rule changes it, and decision 0021 then reads the next scan as different ground instead of
+          # closing findings a changed rule set may simply no longer look for.
+          # Relative: a run step's working directory is the workspace, and naming it relatively keeps this
+          # script runnable on its own, which is how the workflow tests exercise it.
+          rules_dir=".tracefox-rules/rules"
+          if [ -d "$rules_dir" ]; then
+            rules_digest=$(find "$rules_dir" -type f -name '*.yml' -exec sha256sum {} + \
+              | awk '{print $1}' | LC_ALL=C sort | sha256sum | cut -c1-40)
+            rules_count=$(find "$rules_dir" -type f -name '*.yml' | wc -l | tr -d ' ')
+          else
+            rules_digest=""
+            rules_count=0
+          fi
+          semgrep_scope=$(printf '%s\n' \
+            "tool=semgrep" "mode=scan" "target=." "rules=$rules_digest" "count=$rules_count" \
+            "config=$(file_digest .semgrepignore)" | scope)
+          echo "gitleaks_scope=$gitleaks_scope" >> "$GITHUB_OUTPUT"
+          echo "trivy_scope=$trivy_scope" >> "$GITHUB_OUTPUT"
+          echo "semgrep_scope=$semgrep_scope" >> "$GITHUB_OUTPUT"
+          echo "rules_count=$rules_count" >> "$GITHUB_OUTPUT"
+
+          # What kinds of thing this repository holds, from the names of its tracked files (decision 0028).
+          # This is how the portal can say what a scan did NOT look at: this version scans for secrets and
+          # library flaws, so a repository full of Terraform gets a clean report that means less than it looks
+          # like it means.
+          #
+          # Names only. No file is opened, nothing is parsed and nothing is run, so this cannot be a way into
+          # executing a repository's contents. Only tracked files count, so a stray file in the runner's
+          # temporary directory cannot add a category.
+          # Never fatal. If this cannot run, the upload says nothing about what the repository holds, and the
+          # portal shows "could not say" rather than "nothing there". A reporting nicety must not be able to
+          # cost a client their whole scan.
+          detected="" languages="" names=failed
+          if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          names=$(git ls-files -z | tr '\0' '\n' | awk '
+            function base(p) { n = split(p, a, "/"); return a[n] }
+            function add(name, endings,  i, x, k) {
+              k = split(endings, x, " "); for (i = 1; i <= k; i++) lang[x[i]] = name
+            }
+            BEGIN {
+              add("c", "c h"); add("cpp", "cc cpp cxx hpp"); add("csharp", "cs"); add("dart", "dart")
+              add("elixir", "ex exs"); add("go", "go"); add("java", "java"); add("javascript", "js jsx mjs cjs")
+              add("kotlin", "kt"); add("lua", "lua"); add("perl", "pl pm"); add("php", "php"); add("python", "py")
+              add("ruby", "rb"); add("rust", "rs"); add("scala", "scala"); add("svelte", "svelte")
+              add("swift", "swift"); add("typescript", "ts tsx"); add("vue", "vue")
+              add("clojure", "clj cljs"); add("groovy", "groovy")
+              add("haskell", "hs"); add("objectivec", "m mm"); add("solidity", "sol")
+            }
+            {
+              f = base($0); lf = tolower(f); lp = tolower($0)
+              if (lf ~ /^dockerfile(\..*)?$/ || lf ~ /\.dockerfile$/ || lf == "containerfile" \
+                  || lf ~ /^docker-compose(\..*)?\.ya?ml$/) c["container"] = 1
+              if (lp ~ /\.tf$/ || lp ~ /\.tfvars$/ || lp ~ /\.tf\.json$/ || lp ~ /\.bicep$/ \
+                  || lf == "cdk.json" || lf == "serverless.yml" || lf == "serverless.yaml") c["iac"] = 1
+              if (lf == "package-lock.json" || lf == "pnpm-lock.yaml" || lf == "yarn.lock" \
+                  || lf == "requirements.txt" || lf == "poetry.lock" || lf == "pipfile.lock" \
+                  || lf == "go.sum" || lf == "gemfile.lock" || lf == "cargo.lock" \
+                  || lf == "composer.lock" || lf == "pom.xml" || lf ~ /^build\.gradle(\.kts)?$/ \
+                  || lf ~ /\.csproj$/ || lf == "packages.lock.json") c["library"] = 1
+              # The languages, so the portal can say which of them the code rules do not cover (decision 0041).
+              n = split(lf, e, "."); if (n > 1 && e[n] in lang) { c["code"] = 1; l[lang[e[n]]] = 1 }
+            }
+            END { for (k in c) print "kind", k; for (k in l) print "language", k }
+          ') || names=failed
+          fi
+          list() { printf '%s\n' "$names" | awk -v want="$1" '$1 == want { print $2 }' | LC_ALL=C sort | jq -R . | jq -s -c .; }
+          if [ "$names" != failed ]; then
+            detected=$(list kind) || detected=""
+            languages=$(list language) || languages=""
+          fi
+          if [ -n "$languages" ]; then echo "languages=$languages" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$detected" ]; then echo "detected=$detected" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Gitleaks
+        id: gitleaks
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -uo pipefail
+          # dir mode reads the files at this commit, not the history, so removing a secret lets a re-scan
+          # close the finding. --redact keeps the value on this runner. No network: it needs none.
+          if docker run --rm --network none --user "$(id -u):$(id -g)" \
+               -v "$GITHUB_WORKSPACE:/repo:ro" -v "$WORK:/out" -w /repo \
+               "$GITLEAKS_IMAGE" dir . --redact --exit-code 0 --no-banner --log-level error \
+               --report-format sarif --report-path /out/gitleaks.sarif \
+             && jq -e '.runs | type == "array"' "$WORK/gitleaks.sarif" > /dev/null 2>&1; then
+            echo "outcome=completed" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$WORK/gitleaks.sarif"
+            echo "::warning::Gitleaks did not complete, so this commit will not count as scanned."
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trivy
+        id: trivy
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -uo pipefail
+          # Library flaws and misconfigurations: Dockerfiles, Terraform, CloudFormation, Kubernetes and Helm
+          # (decision 0029). Trivy's own secret scanner stays off: secrets are Gitleaks' job, and Trivy's
+          # report would carry the value unredacted.
+          #
+          # --skip-check-update uses the rules built into the pinned image instead of fetching a checks bundle
+          # from a registry at run time. Measured on 0.77.0 against Dockerfile and Terraform fixtures: the same
+          # findings either way, so the fetch buys nothing and would be one more thing whose bad day fails a
+          # client's scan. The rules then move when the image digest moves, which is how everything else here
+          # is pinned. Network is still needed for the vulnerability database.
+          if docker run --rm --user "$(id -u):$(id -g)" \
+               -v "$GITHUB_WORKSPACE:/repo:ro" -v "$WORK:/out" -w /repo \
+               "$TRIVY_IMAGE" fs . --scanners vuln,misconfig --skip-check-update --cache-dir /tmp/trivy --quiet \
+               --format sarif --output /out/trivy.sarif \
+             && jq -e '.runs | type == "array"' "$WORK/trivy.sarif" > /dev/null 2>&1; then
+            echo "outcome=completed" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$WORK/trivy.sarif"
+            echo "::warning::Trivy did not complete, so this commit will not count as scanned."
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Semgrep
+        id: semgrep
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          RULES_COUNT: ${{ steps.prepare.outputs.rules_count }}
+        run: |
+          set -uo pipefail
+          # Code flaws, with rules Tracefox vendored under MIT and Apache 2.0 (decision 0030). The engine is
+          # Semgrep Community Edition, LGPL 2.1 and free to run; Semgrep's own rules are not used, because
+          # their licence forbids using them in a paid service.
+          #
+          # --network none: this engine needs no network, and with none it cannot reach Semgrep's registry even
+          # by accident, which is how we stay certain no rule of theirs is ever fetched. --metrics=off for the
+          # same reason, belt and braces.
+          #
+          # HOME=/tmp because the engine writes a settings folder in its home before it does anything else. The
+          # runner's user has no home inside the image, so without this it tries / and stops, every time.
+          #
+          # If the rules did not arrive, this reports failed and sends nothing. A tool that reports failed
+          # covers nothing, so the portal tells the client their code was not looked at. It never reports a
+          # clean scan it did not do.
+          if [ "${RULES_COUNT:-0}" -lt 1 ]; then
+            echo "::warning::The Tracefox rules were not checked out, so the code was not scanned."
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          elif docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+               -v "$GITHUB_WORKSPACE:/repo:ro" \
+               -v "$GITHUB_WORKSPACE/.tracefox-rules/rules:/$RULES_MOUNT:ro" \
+               -v "$WORK:/out" -w /repo \
+               "$SEMGREP_IMAGE" semgrep scan --config "/$RULES_MOUNT" \
+               --sarif --output /out/semgrep.sarif --metrics=off --quiet --no-git-ignore \
+               --exclude .tracefox-rules . \
+             && jq -e '.runs | type == "array"' "$WORK/semgrep.sarif" > /dev/null 2>&1; then
+            echo "outcome=completed" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$WORK/semgrep.sarif"
+            echo "::warning::Semgrep did not complete, so this commit will not count as scanned for code."
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload to Tracefox
+        id: upload
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          GITLEAKS_OUTCOME: ${{ steps.gitleaks.outputs.outcome }}
+          GITLEAKS_SCOPE: ${{ steps.prepare.outputs.gitleaks_scope }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outputs.outcome }}
+          TRIVY_SCOPE: ${{ steps.prepare.outputs.trivy_scope }}
+          SEMGREP_OUTCOME: ${{ steps.semgrep.outputs.outcome }}
+          SEMGREP_SCOPE: ${{ steps.prepare.outputs.semgrep_scope }}
+          DETECTED: ${{ steps.prepare.outputs.detected }}
+          LANGUAGES: ${{ steps.prepare.outputs.languages }}
+        run: |
+          set -euo pipefail
+          # One report per tool. A tool that did not complete says so and sends no document: that is what lets
+          # the portal tell "nothing found" from "nobody looked".
+          #
+          # Only the fields the portal reads are sent (decision 0039). The scanners' own reports quote the
+          # matched source line, and carry pages of advice for every rule: Semgrep's is over 1 MB before it has
+          # found anything, and an old repository's came to more than the portal accepts. A rule is matched to
+          # its results by id, so rules nothing broke are left out.
+          slim='def present: with_entries(select(.value != null));
+            {version, runs: [.runs[] | (reduce .results[]? as $r ({}; .[$r.ruleId // ""] = true)) as $used | {
+              tool: {driver: (.tool.driver | {name, version, semanticVersion, rules: [.rules[]? | select($used[.id]) | {
+                id, name, helpUri,
+                defaultConfiguration: ({level: .defaultConfiguration.level} | present),
+                properties: ((.properties // {}) | {tags, "security-severity", cvssv3_baseScore} | present)
+              } | present]} | present)},
+              results: [.results[]? | {ruleId, level, locations: [.locations[0]? | values | {
+                physicalLocation: {
+                  artifactLocation: ({uri: .physicalLocation.artifactLocation.uri} | present),
+                  region: ({startLine: .physicalLocation.region.startLine} | present)
+                },
+                message: ({text: .message.text} | present)
+              }]} | present]
+            }]}'
+          report() {
+            local tool=$1 outcome=$2 scope=$3 file="$WORK/$1.sarif"
+            if [ "$outcome" = completed ]; then
+              jq -c --arg tool "$tool" --arg scope "$scope" \
+                "$slim"' | {tool: $tool, outcome: "completed", scopeDigest: $scope, sarif: .}' "$file"
+            else
+              jq -n --arg tool "$tool" '{tool: $tool, outcome: "failed"}'
+            fi
+          }
+          # detected and languages are left out entirely when detection could not run, rather than sent as [].
+          # Absent means the run did not say; [] would mean it looked and the repository holds none of these.
+          {
+            report gitleaks "${GITLEAKS_OUTCOME:-failed}" "$GITLEAKS_SCOPE"
+            report semgrep "${SEMGREP_OUTCOME:-failed}" "$SEMGREP_SCOPE"
+            report trivy "${TRIVY_OUTCOME:-failed}" "$TRIVY_SCOPE"
+          } | jq -c -s --argjson detected "${DETECTED:-null}" --argjson languages "${LANGUAGES:-null}" \
+            '{version: 1, reports: .} + ({detected: $detected, languages: $languages} | with_entries(select(.value != null)))' \
+            > "$WORK/upload.json"
+
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$OIDC_AUDIENCE" | jq -r '.value // empty') || token=""
+          if [ -z "$token" ]; then
+            echo "::error::No GitHub OIDC token. The calling job needs 'permissions: id-token: write'."
+            exit 1
+          fi
+          echo "::add-mask::$token"
+
+          # Retrying is safe: the portal keys an upload on this run, so a repeat is recorded as a duplicate.
+          code=$(curl -sS --retry 3 --max-time 60 -o "$WORK/response.json" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+            --data-binary "@$WORK/upload.json" "${PORTAL_URL%/}/api/ingest/v1/scan") || code=000
+          case "$code" in
+            200|202) echo "Uploaded to Tracefox: $(jq -c '{status, counts}' "$WORK/response.json" 2>/dev/null || echo ok)" ;;
+            *)
+              echo "::error::Tracefox did not accept the upload (HTTP $code). The gate will report this commit as not scanned."
+              jq -r '.error // empty' "$WORK/response.json" 2>/dev/null || true
+              exit 1 ;;
+          esac
+
+      - name: Delete the reports
+        if: always()
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+
+  gate:
+    name: gate
+    needs: scan
+    # Runs even when the scan failed, so the reason a merge is blocked is always the portal's verdict, in words.
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    env:
+      PORTAL_URL: ${{ inputs.portal-url }}
+      OIDC_AUDIENCE: tracefox-portal-scan
+    steps:
+      - name: Ask Tracefox for the verdict
+        id: verdict
+        run: |
+          set -uo pipefail
+          # Fails closed. The only way out with success is an HTTP 200 whose status is exactly "pass".
+          answer="$RUNNER_TEMP/tracefox-verdict.json"
+          case "$PORTAL_URL" in
+            https://*) ;;
+            *) echo "::error::portal-url must start with https://"; exit 1 ;;
+          esac
+
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$OIDC_AUDIENCE" | jq -r '.value // empty') || token=""
+          if [ -z "$token" ]; then
+            echo "::error::No GitHub OIDC token, so Tracefox cannot be asked. The calling job needs 'permissions: id-token: write'. Failing closed."
+            exit 1
+          fi
+          echo "::add-mask::$token"
+
+          code=$(curl -sS --retry 3 --max-time 30 -o "$answer" -w '%{http_code}' \
+            -H "Authorization: Bearer $token" "${PORTAL_URL%/}/api/gate/v1/scan") || code=000
+          status=$(jq -r 'if (.status | type) == "string" then .status else "" end' "$answer" 2>/dev/null || true)
+          message=$(jq -r '.message // .error // empty' "$answer" 2>/dev/null || true)
+
+          # The message names rule ids and file paths from the repository. Workflow commands are paused while it
+          # is printed, so a file named like a workflow command is shown, not obeyed.
+          stop="tracefox-$RANDOM$RANDOM$RANDOM"
+          echo "::stop-commands::$stop"
+          printf '%s\n' "${message:-Tracefox gave no readable answer.}"
+          echo "::$stop::"
+
+          if [ "$code" = 200 ] && [ "$status" = pass ]; then
+            exit 0
+          fi
+          if [ "$code" = 000 ]; then
+            echo "::error::Tracefox could not be reached, so this commit cannot be shown to be safe. Failing closed."
+          else
+            echo "::error::Tracefox security check did not pass (HTTP $code, verdict '${status:-none}')."
+          fi
+          exit 1
