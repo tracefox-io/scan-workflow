@@ -281,15 +281,19 @@ jobs:
           # Only the fields the portal reads are sent (decision 0039). The scanners' own reports quote the
           # matched source line, and carry pages of advice for every rule: Semgrep's is over 1 MB before it has
           # found anything, and an old repository's came to more than the portal accepts. A rule is matched to
-          # its results by id, so rules nothing broke are left out.
+          # its results by id, so rules nothing broke are left out. Of a result's own message, one line of Trivy's is
+          # sent: the versions of the package that fix the flaw (decision 0049).
           slim='def present: with_entries(select(.value != null));
-            {version, runs: [.runs[] | (reduce .results[]? as $r ({}; .[$r.ruleId // ""] = true)) as $used | {
+            def fixed_in: (.message.text // "") | split("\n") | map(select(startswith("Fixed Version: "))) | first;
+            {version, runs: [.runs[] | (.tool.driver.name == "Trivy") as $trivy | (reduce .results[]? as $r ({}; .[$r.ruleId // ""] = true)) as $used | {
               tool: {driver: (.tool.driver | {name, version, semanticVersion, rules: [.rules[]? | select($used[.id]) | {
                 id, name, helpUri,
                 defaultConfiguration: ({level: .defaultConfiguration.level} | present),
                 properties: ((.properties // {}) | {tags, "security-severity", cvssv3_baseScore} | present)
               } | present]} | present)},
-              results: [.results[]? | {ruleId, level, locations: [.locations[0]? | values | {
+              results: [.results[]? | {ruleId, level,
+                message: (if $trivy then (fixed_in | if . then {text: .} else null end) else null end),
+                locations: [.locations[0]? | values | {
                 physicalLocation: {
                   artifactLocation: ({uri: .physicalLocation.artifactLocation.uri} | present),
                   region: ({startLine: .physicalLocation.region.startLine} | present)
