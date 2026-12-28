@@ -33,6 +33,63 @@ jobs:
 
 Then, in the repository's branch protection or ruleset, make **`tracefox / gate`** a required check.
 
+## Add it to a project on gitlab.com
+
+The same scan runs in GitLab CI. Your portal shows these lines with the address and the commit filled in. Add them
+to `.gitlab-ci.yml`:
+
+```yaml
+include:
+  - remote: https://raw.githubusercontent.com/tracefox-io/scan-workflow/COMMIT_SHA_FROM_TRACEFOX/gitlab/scan.yml
+    inputs:
+      portal-url: PORTAL_URL_FROM_TRACEFOX
+      ref: COMMIT_SHA_FROM_TRACEFOX
+```
+
+It adds one job, `tracefox`, which runs on merge requests and on the default branch. Then, in the project's merge
+request settings, switch on **Pipelines must succeed**.
+
+- The job proves who it is with its own GitLab ID token. No API key or CI/CD variable is stored.
+- It needs a runner that can start containers (Docker-in-Docker), which gitlab.com's own Linux runners can. On a
+  runner that cannot, the job fails and says so.
+- It runs in the `test` stage. If your pipeline has no such stage, add `stage: your-stage` to the inputs.
+- Your default branch must be the main branch Tracefox has for the project.
+- Only gitlab.com is supported. A GitLab server you run yourself is not.
+- Merge requests from forks fail, because their pipelines run in the fork, which is not connected.
+
+## Run it in AWS CodeBuild
+
+The same scan runs in a CodeBuild build project. Your portal shows this buildspec with the address, the commit and
+the repository's name filled in:
+
+```yaml
+version: 0.2
+env:
+  variables:
+    TRACEFOX_PORTAL_URL: PORTAL_URL_FROM_TRACEFOX
+    TRACEFOX_REF: COMMIT_SHA_FROM_TRACEFOX
+    TRACEFOX_REPOSITORY: NAME_IN_THE_PORTAL
+phases:
+  build:
+    commands:
+      - curl -fsSL -o /tmp/tracefox-scan.sh https://raw.githubusercontent.com/tracefox-io/scan-workflow/COMMIT_SHA_FROM_TRACEFOX/codebuild/scan.sh
+      - sh /tmp/tracefox-scan.sh
+```
+
+- The build proves which AWS account it ran in with a token AWS signs. No API key is stored. Switch that on once
+  for the account with `aws iam enable-outbound-web-identity-federation`, and allow the build project's role
+  `sts:GetWebIdentityToken` and `sts:TagGetWebIdentityToken`. The portal shows a policy that allows them for
+  Tracefox alone.
+- Switch on **privileged mode** in the build project's environment, so the build can start the scanners.
+- Have the project build pull requests and your main branch. A build AWS does not tell the branch of, such as one
+  CodePipeline starts, is scanned and judged but settles nothing, unless you add `TRACEFOX_BRANCH: main` to the
+  variables of a project that only ever builds that branch.
+- AWS proves the account. The repository's name, the commit and the branch are what the build says. So anybody who
+  can run a build with that role can speak for the repository: keep the role to the build project.
+- There is no link from a finding to its file, because the portal is not told where the code is kept.
+
+Everything below is true of all three, except where it names a GitHub setting.
+
 ## What to expect
 
 - **The first pull request fails with "not scanned".** That is deliberate: a commit nobody scanned is treated
@@ -65,7 +122,8 @@ over 1 MB. Those are the scanner's own defaults. A `.semgrepignore` file in your
 list with yours.
 
 The code rules are not Semgrep's. Semgrep's own rules are licensed for a company's internal use and may not be
-used in a service like this one, so Tracefox vendors rules from elsewhere under MIT and Apache 2.0. They travel
+used in a service like this one, so Tracefox vendors rules from elsewhere under MIT and Apache 2.0, and may add its
+own, in `rules/tracefox`. They travel
 inside this repository at the commit you pinned, so the same commit always scans with the same rules, and the
 engine runs with no network access at all.
 
