@@ -96,6 +96,9 @@ Everything below is true of all three, except where it names a GitHub setting.
   the same as a failing one, so switching the scanners off can never be the quickest way to a green check.
   Merge the workflow and the next run has something to judge.
 - **A scanner that did not finish fails the check**, naming the tool. Re-run the job.
+- **A Java project may be scanned twice.** Trivy fetches the files a `pom.xml` names from Maven Central, which sometimes
+  refuses. The scan then runs again with Google's public mirror of it. If that does not answer either, the check fails and
+  says so: wait 30 minutes and re-run the job.
 - **Pull requests from forks fail**, because GitHub gives them no OIDC token.
 - **If Tracefox cannot be reached, the check fails.** It never passes on silence.
 - The check's log shows rule ids and file paths for what is blocking. It never shows a secret's value: Gitleaks
@@ -112,6 +115,10 @@ manifests. No file is opened, nothing is parsed and nothing is run.
 Your portal uses that to say what the scan did not cover. This version checks for committed secrets, known
 library flaws, Dockerfiles, infrastructure files and code. If your portal names one of those kinds, a scanner
 did not finish, and your report says so rather than reading as clean.
+
+If a Java project names a file that is on neither, such as a parent in your own private repository, some of its libraries
+cannot be checked. The job's log names the files, and your portal and your report say that it happened. Only the fact is
+sent to Tracefox, not the names.
 
 The code rules cover C#, Go, Java, JavaScript, Python, Scala and TypeScript. If your repository also holds
 code in another common language, your portal and your report name that language as not checked. Secrets and

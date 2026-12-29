@@ -197,16 +197,72 @@ tracefox:
         # Trivy. Library flaws and misconfigurations (decision 0029). Its own secret scanner stays off: secrets
         # are Gitleaks' job, and Trivy's report would carry the value unredacted. --skip-check-update uses the
         # rules built into the pinned image. Network is still needed for the vulnerability database.
-        if docker run --rm --user "$me" \
-             -v "$CI_PROJECT_DIR:/repo:ro" -v "$WORK:/out" -w /repo \
-             "$TRIVY_IMAGE" fs . --scanners vuln,misconfig --skip-check-update --cache-dir /tmp/trivy --quiet \
-             --format sarif --output /out/trivy.sarif \
-           && jq -e '.runs | type == "array"' "$WORK/trivy.sarif" > /dev/null 2>&1; then
-          trivy_outcome=completed
+        warn() { echo "WARNING: $1"; }
+        # A pom.xml names files kept elsewhere, and Trivy fetches them from Maven Central (decision 0073). What went
+        # wrong with that is only in its debug log, and the project's own modules only in its JSON, so both are kept
+        # in the work folder and the SARIF is made from the JSON. Neither is printed or sent.
+        central="https://repo.maven.apache.org/"
+        mirror="https://maven-central.storage-download.googleapis.com/"
+        trivy_fs() {
+          rm -f "$WORK/trivy.json"
+          docker run --rm --user "$me" "$@" \
+            -v "$CI_PROJECT_DIR:/repo:ro" -v "$WORK:/out" -w /repo \
+            "$TRIVY_IMAGE" fs . --scanners vuln,misconfig --skip-check-update --cache-dir /tmp/trivy --debug \
+            --format json --list-all-pkgs --output /out/trivy.json 2> "$WORK/trivy.log" > /dev/null \
+          && jq -e '.SchemaVersion' "$WORK/trivy.json" > /dev/null 2>&1
+        }
+        # Maven Central would not answer. "Not found" is an answer; a refusal, an error or no reply is not, and Trivy
+        # carries on after most of those as if the file did not matter.
+        unanswered() {
+          grep -q '429 Too Many Requests' "$WORK/trivy.log" \
+          || awk -v a="url=\"$central" -v b="url=\"$mirror" '
+               /Failed to fetch/ && !/statusCode=404/ && (index($0, a) || index($0, b)) { found = 1 }
+               END { exit !found }' "$WORK/trivy.log"
+        }
+        trivy_outcome=failed maven_incomplete=""
+        if trivy_fs; then trivy_outcome=completed; fi
+        if unanswered; then
+          # Again from the start, with Google's public copy of Maven Central in its place. Never --offline-scan: it
+          # finishes, and leaves out most of a Java project's libraries without a word.
+          echo "Maven Central did not answer for every file, so the scan is running again with a mirror of it."
+          mkdir -p "$WORK/maven/.m2"
+          printf '%s' "<settings><mirrors><mirror><id>google-maven-central</id><mirrorOf>central</mirrorOf><url>${mirror}maven2/</url></mirror></mirrors></settings>" \
+            > "$WORK/maven/.m2/settings.xml"
+          trivy_outcome=failed
+          if trivy_fs -e HOME=/maven -v "$WORK/maven:/maven:ro"; then trivy_outcome=completed; fi
+          if unanswered; then
+            trivy_outcome=failed
+            warn "Trivy could not read this Java project's libraries: Maven Central and its mirror did not answer. Nothing is wrong with your change. Wait 30 minutes, then re-run this job."
+          fi
+        fi
+        if [ "$trivy_outcome" = completed ]; then
+          docker run --rm --network none --user "$me" -v "$WORK:/out" \
+            "$TRIVY_IMAGE" convert --quiet --format sarif --output /out/trivy.sarif /out/trivy.json \
+          && jq -e '.runs | type == "array"' "$WORK/trivy.sarif" > /dev/null 2>&1 || trivy_outcome=failed
+        fi
+        if [ "$trivy_outcome" = completed ]; then
+          # The Maven files nobody has, less the project's own modules, which are not published anywhere. A parent in
+          # the client's private repository is the usual one. Names without versions, so a new version of one is not
+          # new ground.
+          jq -r '.Results[]? | select(.Type == "pom") | .Packages[]?
+            | select(.Relationship == "root" or .Relationship == "workspace") | .Name' "$WORK/trivy.json" \
+            | LC_ALL=C sort -u > "$WORK/maven-own"
+          {
+            grep -oE '[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[^ ]* was not found in local' "$WORK/trivy.log" \
+              | cut -d: -f1,2 || true
+            sed -nE 's/.*Dependency version cannot be determined\..*GroupID="([A-Za-z0-9_.-]+)" ArtifactID="([A-Za-z0-9_.-]+)".*/\1:\2/p' "$WORK/trivy.log"
+          } | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$WORK/maven-own" > "$WORK/maven-missing"
+          maven_incomplete=false
+          if [ -s "$WORK/maven-missing" ]; then
+            maven_incomplete=true
+            # Different ground (decision 0021): a flaw this run is silent about may sit behind a file it never saw.
+            trivy_scope=$({ echo "$trivy_scope"; cat "$WORK/maven-missing"; } | sha256sum | cut -c1-40)
+            warn "Some Maven files could not be found, so some Java libraries were not checked. Your Tracefox report says so. The first 20:"
+            head -n 20 "$WORK/maven-missing" | sed 's/^/  /'
+          fi
         else
           rm -f "$WORK/trivy.sarif"
-          echo "WARNING: Trivy did not complete, so this commit will not count as scanned."
-          trivy_outcome=failed
+          warn "Trivy did not complete, so this commit will not count as scanned."
         fi
 
         # Semgrep, with rules Tracefox vendored under MIT and Apache 2.0 (decision 0030). --network none: this
@@ -265,7 +321,8 @@ tracefox:
           report semgrep "${semgrep_outcome:-failed}" "$semgrep_scope"
           report trivy "${trivy_outcome:-failed}" "$trivy_scope"
         } | jq -c -s --argjson detected "${detected:-null}" --argjson languages "${languages:-null}" \
-          '{version: 1, reports: .} + ({detected: $detected, languages: $languages} | with_entries(select(.value != null)))' \
+          --argjson maven "${maven_incomplete:-null}" \
+          '{version: 1, reports: .} + ({detected: $detected, languages: $languages, mavenIncomplete: $maven} | with_entries(select(.value != null)))' \
           > "$WORK/upload.json"
 
         if [ ! -f "$WORK/auth" ]; then
@@ -316,5 +373,5 @@ tracefox:
       # in the portal's own words. Only the verdict decides whether the job passes.
       scan || echo "The scan did not finish. Asking Tracefox for the verdict all the same."
       # The reports are deleted before anything else can go wrong. What is left is the token and the answer.
-      rm -rf "$WORK/src" "$WORK"/*.sarif "$WORK/upload.json" "$WORK/response.json"
+      rm -rf "$WORK/src" "$WORK"/*.sarif "$WORK"/trivy.* "$WORK"/maven* "$WORK/upload.json" "$WORK/response.json"
       verdict
